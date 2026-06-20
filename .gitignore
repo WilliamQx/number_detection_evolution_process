@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+
+datasets/
+exports/
+runs/
+training_datasets/
+Ultralytics/
+.import_uploads/
+.codex_start*.log
+.codex_tmp*.log
