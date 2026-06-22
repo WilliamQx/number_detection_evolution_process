@@ -172,7 +172,8 @@ INDEX_HTML = r"""<!doctype html>
     }
     aside, .right {
       background: var(--panel);
-      overflow: auto;
+      overflow-y: auto;
+      overflow-x: hidden;
     }
     aside { border-right: 1px solid var(--line); }
     .right { border-left: 1px solid var(--line); padding: 12px; }
@@ -219,6 +220,25 @@ INDEX_HTML = r"""<!doctype html>
     button:disabled { opacity: .55; cursor: not-allowed; }
     .row { display: flex; gap: 6px; align-items: center; }
     .row > * { flex: 1; }
+    .import-controls {
+      display: grid;
+      grid-template-columns: 86px minmax(0, 1fr);
+      gap: 8px;
+      align-items: end;
+    }
+    .import-controls button, .action-grid button { width: 100%; }
+    .action-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .import-progress-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: start;
+    }
+    .import-progress-row .help { overflow-wrap: anywhere; }
     .check-row {
       display: flex;
       align-items: center;
@@ -232,7 +252,8 @@ INDEX_HTML = r"""<!doctype html>
       padding: 0;
       list-style: none;
       max-height: 32vh;
-      overflow: auto;
+      overflow-y: auto;
+      overflow-x: hidden;
     }
     .frame-list li {
       display: grid;
@@ -244,6 +265,12 @@ INDEX_HTML = r"""<!doctype html>
       color: var(--muted);
       cursor: pointer;
       font-size: 12px;
+    }
+    .frame-list li > span:first-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .frame-list li:hover, .frame-list li.current { background: #252c30; color: var(--text); }
     .pill {
@@ -366,12 +393,11 @@ INDEX_HTML = r"""<!doctype html>
       <div class="panel-block">
         <h2>Import Video</h2>
         <input id="videoFileInput" type="file" accept="video/mp4,video/*">
-        <div class="row">
+        <div class="import-controls">
           <label>Frames <input id="importFrameCount" type="number" min="1" value="100"></label>
-          <label>Name <input id="importDatasetName" placeholder="Auto"></label>
+          <button id="importBtn" class="primary">Import</button>
         </div>
-        <button id="importBtn" class="primary">Import And Extract Frames</button>
-        <div class="row">
+        <div class="import-progress-row">
           <span id="importProgressText" class="help">No import in progress.</span>
           <span id="importProgressPercent" class="help">0%</span>
         </div>
@@ -390,9 +416,9 @@ INDEX_HTML = r"""<!doctype html>
           <label>Crop <input id="cropSizeInput" type="number" min="64" step="32" value="224"></label>
         </div>
         <label class="check-row"><input id="replaceCropsInput" type="checkbox"> Replace existing crops</label>
-        <div class="row">
-          <button id="generateFrameBtn">Generate Frame</button>
-          <button id="generateAllBtn">Generate Missing</button>
+        <div class="action-grid">
+          <button id="generateFrameBtn" title="Generate crops for the current frame">Current</button>
+          <button id="generateAllBtn" title="Generate crops for every frame that has none">Missing</button>
         </div>
       </div>
 
@@ -574,15 +600,27 @@ function predictionThreshold() {
   return Number(document.getElementById('predictConfInput').value || 0.60);
 }
 
+function formatTimestamp(value) {
+  const total = Math.max(0, Math.round(Number(value || 0)));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
 function renderFrames() {
   frameListEl.innerHTML = '';
   for (const frame of frames) {
     const total = Number(frame.crop_count || 0);
     const labeled = Number(frame.labeled_crop_count || 0);
     const pillText = total ? `${labeled}/${total}` : '0';
+    const frameNumber = String(frame.source_frame_index || '').padStart(5, '0');
+    const shortLabel = `#${frameNumber} · ${formatTimestamp(frame.timestamp_sec)}`;
     const li = document.createElement('li');
     li.className = frame.frame_id === currentFrameId ? 'current' : '';
-    li.innerHTML = `<span>${frame.frame_id}</span><span class="pill ${labeled && labeled === total ? 'done' : ''}">${pillText}</span>`;
+    li.title = frame.frame_id;
+    li.innerHTML = `<span>${shortLabel}</span><span class="pill ${labeled && labeled === total ? 'done' : ''}">${pillText}</span>`;
     li.onclick = () => selectFrame(frame.frame_id);
     frameListEl.appendChild(li);
   }
@@ -761,6 +799,10 @@ async function loadCrops() {
   frameInfoEl.textContent = frame ? `${frame.frame_id} | ${frame.source_video} | ${Number(frame.timestamp_sec || 0).toFixed(2)}s` : '';
   frameImage = new Image();
   frameImage.onload = drawStage;
+  frameImage.onerror = () => {
+    setStatus(`Failed to load frame image: ${currentFrameId}`, 'danger');
+    drawStage();
+  };
   frameImage.src = '/frame?' + new URLSearchParams({dataset: selectedDataset(), frame_id: currentFrameId, v: Date.now()}).toString();
   const data = await api('/api/crops?' + new URLSearchParams({dataset: selectedDataset(), frame_id: currentFrameId}).toString());
   crops = data.crops || [];
@@ -819,8 +861,7 @@ async function importVideo() {
   if (!importPoll) importPoll = setInterval(() => pollImport().catch(() => {}), 500);
   const qs = new URLSearchParams({
     filename: file.name,
-    frame_count: document.getElementById('importFrameCount').value || '100',
-    dataset_name: document.getElementById('importDatasetName').value || ''
+    frame_count: document.getElementById('importFrameCount').value || '100'
   });
   try {
     const data = await api('/api/import-video-upload?' + qs.toString(), {
@@ -1121,6 +1162,14 @@ def slugify(value: str, fallback: str = "item") -> str:
     return slug or fallback
 
 
+def compact_slug(value: str, max_length: int = 64, fallback: str = "item") -> str:
+    slug = slugify(value, fallback)
+    if len(slug) <= max_length:
+        return slug
+    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+    return f"{slug[: max_length - len(digest) - 1].rstrip('._-')}_{digest}"
+
+
 def bool_text(value: bool) -> str:
     return "true" if value else "false"
 
@@ -1170,6 +1219,51 @@ def read_crops(dataset_path: Path) -> list[dict[str, str]]:
 
 def write_crops(dataset_path: Path, rows: list[dict[str, str]]) -> None:
     write_csv_rows(dataset_path / CROP_MANIFEST_NAME, CROP_FIELDS, rows)
+
+
+def windows_extended_path(path: Path) -> str:
+    resolved = str(path.resolve())
+    if os.name == "nt" and not resolved.startswith("\\\\?\\"):
+        return f"\\\\?\\{resolved}"
+    return resolved
+
+
+def repair_legacy_frame_paths() -> int:
+    repaired = 0
+    if not DATASETS_ROOT.exists():
+        return repaired
+    for dataset_dir in DATASETS_ROOT.iterdir():
+        manifest_path = dataset_dir / FRAME_MANIFEST_NAME
+        if not dataset_dir.is_dir() or not manifest_path.exists():
+            continue
+        frames = read_frames(dataset_dir)
+        if not frames or all(Path(row["frame_path"]).exists() for row in frames):
+            continue
+        updated_paths: dict[str, str] = {}
+        for position, row in enumerate(frames, start=1):
+            frame_number = str(row.get("source_frame_index") or position)
+            frame_number = frame_number.zfill(5) if frame_number.isdigit() else f"{position:05d}"
+            target = dataset_dir / "frames" / f"frame_{frame_number}.jpg"
+            source = Path(row["frame_path"])
+            if not target.exists():
+                source_extended = windows_extended_path(source)
+                if os.path.exists(source_extended):
+                    os.replace(source_extended, windows_extended_path(target))
+            if target.exists():
+                row["frame_path"] = str(target)
+                updated_paths[row["frame_id"]] = str(target)
+                repaired += 1
+        write_frames(dataset_dir, frames)
+        crops = read_crops(dataset_dir)
+        changed_crops = False
+        for crop in crops:
+            repaired_path = updated_paths.get(crop.get("frame_id", ""))
+            if repaired_path and crop.get("frame_path") != repaired_path:
+                crop["frame_path"] = repaired_path
+                changed_crops = True
+        if changed_crops:
+            write_crops(dataset_dir, crops)
+    return repaired
 
 
 def model_id_for_path(path: Path) -> str:
@@ -1228,7 +1322,7 @@ def extract_frame(ffmpeg: str, video_path: Path, output_path: Path, timestamp: f
 
 def unique_dataset_dir(base_name: str) -> Path:
     DATASETS_ROOT.mkdir(parents=True, exist_ok=True)
-    stem = slugify(base_name, "dataset")
+    stem = compact_slug(base_name, 64, "dataset")
     candidate = DATASETS_ROOT / stem
     counter = 2
     while candidate.exists():
@@ -1299,7 +1393,7 @@ def create_import_dataset(
     crops_dir.mkdir(parents=True, exist_ok=True)
 
     dataset_id = dataset_dir.name
-    video_id = slugify(Path(source_video_name).stem, "video")
+    video_id = compact_slug(Path(source_video_name).stem, 48, "video")
     prefix = video_id
     timestamps = [((index + 0.5) * duration / frame_count) for index in range(frame_count)]
     rows: list[dict[str, str]] = []
@@ -1317,7 +1411,7 @@ def create_import_dataset(
         tasks = []
         for index, timestamp in enumerate(timestamps, start=1):
             frame_id = f"{prefix}_{index:05d}"
-            image_name = f"{frame_id}.jpg"
+            image_name = f"frame_{index:05d}.jpg"
             frame_path = frames_dir / image_name
             rows.append(
                 {
@@ -1343,6 +1437,9 @@ def create_import_dataset(
                 current_frame=completed,
                 total_frames=frame_count,
             )
+    missing_frames = [row["frame_path"] for row in rows if not Path(row["frame_path"]).exists()]
+    if missing_frames:
+        raise RuntimeError(f"Frame extraction completed but {len(missing_frames)} image file(s) are not readable.")
     update_import_job(status="writing", message="Writing manifests...", progress=97.0)
     write_frames(dataset_dir, rows)
     write_crops(dataset_dir, [])
@@ -2423,6 +2520,10 @@ def main() -> int:
     TRAINING_DATASETS_ROOT.mkdir(parents=True, exist_ok=True)
     ULTRALYTICS_CONFIG.mkdir(parents=True, exist_ok=True)
     IMPORT_UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+
+    repaired_frames = repair_legacy_frame_paths()
+    if repaired_frames:
+        safe_print(f"Repaired {repaired_frames} legacy long frame path(s).")
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     safe_print(f"Number labeler running at http://{args.host}:{args.port}")
