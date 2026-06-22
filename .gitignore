@@ -10,3 +10,4 @@ Ultralytics/
 .import_uploads/
 .codex_start*.log
 .codex_tmp*.log
+.server*.log

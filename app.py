@@ -39,6 +39,24 @@ DEFAULT_CROP_MARGIN = 0.15
 DEFAULT_CLASSIFIER_MODEL = "yolo11n-cls.pt"
 DEFAULT_CLASSIFY_CONF_THRESHOLD = 0.60
 SEGMENT_SECONDS = 10.0
+AUDIO_SAMPLE_RATE = 8000
+AUDIO_CHANNELS = 2
+AUDIO_WINDOW_SECONDS = 0.1
+AUDIO_LOCAL_BASELINE_SECONDS = 30.0
+AUDIO_LOCAL_BASELINE_PERCENTILE = 90.0
+AUDIO_EVENT_MIN_GAP_SECONDS = 90.0
+AUDIO_SAMPLE_ANCHORS_SECONDS = (0.1, 0.3, 0.5, 0.7, 1.0)
+AUDIO_FRAMES_PER_ANCHOR = 2
+AUDIO_FRAME_PAIR_GAP_SECONDS = 0.04
+AUDIO_SAMPLE_OFFSETS_SECONDS = tuple(
+    anchor + pair_index * AUDIO_FRAME_PAIR_GAP_SECONDS
+    for anchor in AUDIO_SAMPLE_ANCHORS_SECONDS
+    for pair_index in range(AUDIO_FRAMES_PER_ANCHOR)
+)
+AUDIO_PEAK_DB_THRESHOLD = -12.0
+AUDIO_DELTA_DB_THRESHOLD = 3.5
+AUDIO_CREST_DB_THRESHOLD = 4.0
+DEFAULT_MAX_AUDIO_EVENTS = 24
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -104,6 +122,12 @@ FRAME_FIELDS = [
     "source_video",
     "source_frame_index",
     "timestamp_sec",
+    "sampling_mode",
+    "audio_event_index",
+    "audio_event_time_sec",
+    "sample_offset_sec",
+    "audio_peak_db",
+    "audio_delta_db",
     "created_at",
 ]
 
@@ -393,10 +417,18 @@ INDEX_HTML = r"""<!doctype html>
       <div class="panel-block">
         <h2>Import Video</h2>
         <input id="videoFileInput" type="file" accept="video/mp4,video/*">
+        <label>Sampling
+          <select id="samplingModeSelect">
+            <option value="audio" selected>Break sound</option>
+            <option value="uniform">Uniform</option>
+          </select>
+        </label>
         <div class="import-controls">
-          <label>Frames <input id="importFrameCount" type="number" min="1" value="100"></label>
+          <label id="audioEventsControl">Max events <input id="maxAudioEventsInput" type="number" min="1" value="24"></label>
+          <label id="uniformFramesControl" class="hidden">Frames <input id="importFrameCount" type="number" min="1" value="100"></label>
           <button id="importBtn" class="primary">Import</button>
         </div>
+        <div id="audioSamplingHint" class="help">2 frames at +0.1, +0.3, +0.5, +0.7, +1.0s. Events are at least 90s apart.</div>
         <div class="import-progress-row">
           <span id="importProgressText" class="help">No import in progress.</span>
           <span id="importProgressPercent" class="help">0%</span>
@@ -528,6 +560,7 @@ const stage = document.getElementById('stage');
 const ctx = stage.getContext('2d');
 const cropFilterSelect = document.getElementById('cropFilterSelect');
 const qualitySelect = document.getElementById('qualitySelect');
+const samplingModeSelect = document.getElementById('samplingModeSelect');
 const importProgressBarEl = document.getElementById('importProgressBar');
 const importProgressTextEl = document.getElementById('importProgressText');
 const importProgressPercentEl = document.getElementById('importProgressPercent');
@@ -609,6 +642,13 @@ function formatTimestamp(value) {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
+function updateSamplingControls() {
+  const audioMode = samplingModeSelect.value === 'audio';
+  document.getElementById('audioEventsControl').classList.toggle('hidden', !audioMode);
+  document.getElementById('uniformFramesControl').classList.toggle('hidden', audioMode);
+  document.getElementById('audioSamplingHint').classList.toggle('hidden', !audioMode);
+}
+
 function renderFrames() {
   frameListEl.innerHTML = '';
   for (const frame of frames) {
@@ -616,7 +656,9 @@ function renderFrames() {
     const labeled = Number(frame.labeled_crop_count || 0);
     const pillText = total ? `${labeled}/${total}` : '0';
     const frameNumber = String(frame.source_frame_index || '').padStart(5, '0');
-    const shortLabel = `#${frameNumber} · ${formatTimestamp(frame.timestamp_sec)}`;
+    const shortLabel = frame.sampling_mode === 'audio'
+      ? `E${String(frame.audio_event_index || '').padStart(2, '0')} +${Number(frame.sample_offset_sec || 0).toFixed(2)}s · ${formatTimestamp(frame.timestamp_sec)}`
+      : `#${frameNumber} · ${formatTimestamp(frame.timestamp_sec)}`;
     const li = document.createElement('li');
     li.className = frame.frame_id === currentFrameId ? 'current' : '';
     li.title = frame.frame_id;
@@ -846,7 +888,7 @@ async function pollImport() {
   const data = await api('/api/import/status');
   const job = data.job || {};
   renderImportJob(job);
-  if (importPoll && !['uploading', 'probing', 'extracting', 'writing'].includes(job.status)) {
+  if (importPoll && !['uploading', 'probing', 'analyzing_audio', 'extracting', 'writing'].includes(job.status)) {
     clearInterval(importPoll);
     importPoll = null;
   }
@@ -861,7 +903,9 @@ async function importVideo() {
   if (!importPoll) importPoll = setInterval(() => pollImport().catch(() => {}), 500);
   const qs = new URLSearchParams({
     filename: file.name,
-    frame_count: document.getElementById('importFrameCount').value || '100'
+    sampling_mode: samplingModeSelect.value,
+    frame_count: document.getElementById('importFrameCount').value || '100',
+    max_events: document.getElementById('maxAudioEventsInput').value || '24'
   });
   try {
     const data = await api('/api/import-video-upload?' + qs.toString(), {
@@ -1117,6 +1161,7 @@ document.getElementById('trainBtn').onclick = () => startTraining().catch(err =>
 datasetSelect.onchange = async () => { populateVideos(); await loadFrames(); };
 videoSelect.onchange = () => loadFrames().catch(err => setStatus(err.message, 'danger'));
 cropFilterSelect.onchange = renderCrops;
+samplingModeSelect.onchange = updateSamplingControls;
 window.onresize = drawStage;
 
 document.addEventListener('keydown', event => {
@@ -1132,6 +1177,7 @@ document.addEventListener('keydown', event => {
 });
 
 renderLabelButtons();
+updateSamplingControls();
 loadModels().catch(err => setStatus(err.message, 'danger'));
 loadDatasets().catch(err => setStatus(err.message, 'danger'));
 refreshTrainingPreview().catch(() => {});
@@ -1368,96 +1414,303 @@ def current_import_job() -> dict[str, object]:
         return dict(import_job)
 
 
+def analyze_audio_events(
+    ffmpeg: str,
+    video_path: Path,
+    duration: float,
+    max_events: int,
+) -> list[dict[str, float | int]]:
+    if max_events <= 0:
+        raise ValueError("max_events must be positive")
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("Break-sound sampling needs numpy. Run setup_env.ps1 first.") from exc
+
+    update_import_job(
+        status="analyzing_audio",
+        message="Scanning audio for loud break-like sounds...",
+        progress=5.0,
+        current_frame=0,
+        total_frames=0,
+    )
+    samples_per_window = max(1, round(AUDIO_SAMPLE_RATE * AUDIO_WINDOW_SECONDS))
+    bytes_per_window = samples_per_window * AUDIO_CHANNELS * 4
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        str(AUDIO_CHANNELS),
+        "-ar",
+        str(AUDIO_SAMPLE_RATE),
+        "-acodec",
+        "pcm_f32le",
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if process.stdout is None or process.stderr is None:
+        process.kill()
+        raise RuntimeError("Could not start ffmpeg audio analysis.")
+
+    peak_values: list[float] = []
+    rms_values: list[float] = []
+    pending = b""
+    last_progress_second = -1
+    while True:
+        chunk = process.stdout.read(bytes_per_window * 256)
+        if not chunk:
+            break
+        pending += chunk
+        usable_size = len(pending) - (len(pending) % bytes_per_window)
+        if usable_size <= 0:
+            continue
+        samples = np.frombuffer(pending[:usable_size], dtype="<f4").reshape(
+            -1, samples_per_window, AUDIO_CHANNELS
+        )
+        pending = pending[usable_size:]
+        channel_energy = np.sum(np.square(samples), axis=2)
+        peak_energy = np.maximum(np.max(channel_energy, axis=1), 1e-24)
+        rms_energy = np.maximum(np.mean(channel_energy, axis=1), 1e-24)
+        peak_values.extend((10.0 * np.log10(peak_energy)).tolist())
+        rms_values.extend((10.0 * np.log10(rms_energy)).tolist())
+        processed_seconds = len(peak_values) * AUDIO_WINDOW_SECONDS
+        progress_second = int(processed_seconds)
+        if progress_second >= last_progress_second + 5:
+            last_progress_second = progress_second
+            update_import_job(
+                status="analyzing_audio",
+                message=f"Scanned {processed_seconds / 60:.1f} of {duration / 60:.1f} minutes of audio...",
+                progress=5.0 + min(1.0, processed_seconds / max(duration, 0.1)) * 52.0,
+            )
+
+    stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
+    return_code = process.wait()
+    if return_code != 0:
+        if "matches no streams" in stderr.lower() or "does not contain any stream" in stderr.lower():
+            raise RuntimeError("This video has no readable audio track. Choose Uniform sampling and import again.")
+        raise RuntimeError(stderr or "ffmpeg could not analyze the video audio.")
+    if not peak_values:
+        raise RuntimeError("This video has no readable audio samples. Choose Uniform sampling and import again.")
+
+    peak_db = np.asarray(peak_values, dtype=np.float32)
+    rms_db = np.asarray(rms_values, dtype=np.float32)
+    baseline_windows = max(1, round(AUDIO_LOCAL_BASELINE_SECONDS / AUDIO_WINDOW_SECONDS))
+    raw_candidates: list[dict[str, float]] = []
+    latest_event_time = max(0.0, duration - max(AUDIO_SAMPLE_OFFSETS_SECONDS) - 0.1)
+    for index in np.flatnonzero((peak_db >= AUDIO_PEAK_DB_THRESHOLD) & ((peak_db - rms_db) >= AUDIO_CREST_DB_THRESHOLD)):
+        position = int(index)
+        start = max(0, position - baseline_windows)
+        baseline_slice = rms_db[start:position]
+        if baseline_slice.size < 10:
+            continue
+        local_baseline_db = float(np.percentile(baseline_slice, AUDIO_LOCAL_BASELINE_PERCENTILE))
+        delta_db = float(peak_db[position] - local_baseline_db)
+        event_time = position * AUDIO_WINDOW_SECONDS
+        if delta_db < AUDIO_DELTA_DB_THRESHOLD or event_time > latest_event_time:
+            continue
+        crest_db = float(peak_db[position] - rms_db[position])
+        raw_candidates.append(
+            {
+                "time_sec": event_time,
+                "peak_db": float(peak_db[position]),
+                "delta_db": delta_db,
+                "crest_db": crest_db,
+                "score": float(peak_db[position]) + 1.5 * delta_db + 0.25 * crest_db,
+            }
+        )
+
+    selected: list[dict[str, float]] = []
+    for candidate in sorted(raw_candidates, key=lambda item: item["score"], reverse=True):
+        if all(abs(candidate["time_sec"] - item["time_sec"]) >= AUDIO_EVENT_MIN_GAP_SECONDS for item in selected):
+            selected.append(candidate)
+    selected = sorted(selected, key=lambda item: item["score"], reverse=True)[:max_events]
+    selected.sort(key=lambda item: item["time_sec"])
+    if not selected:
+        raise RuntimeError(
+            "No loud break-like sound was found in this video. "
+            "Choose Uniform sampling and import again, or use a video with a clear audio track."
+        )
+    events: list[dict[str, float | int]] = []
+    for event_index, candidate in enumerate(selected, start=1):
+        events.append({"event_index": event_index, **candidate})
+    update_import_job(
+        status="analyzing_audio",
+        message=f"Found {len(events)} sound event(s). Preparing {len(events) * len(AUDIO_SAMPLE_OFFSETS_SECONDS)} frames...",
+        progress=60.0,
+        current_frame=0,
+        total_frames=len(events) * len(AUDIO_SAMPLE_OFFSETS_SECONDS),
+    )
+    return events
+
+
 def create_import_dataset(
     video_path: Path,
     frame_count: int,
     dataset_name: str | None,
     source_video_name: str,
+    sampling_mode: str = "audio",
+    max_events: int = DEFAULT_MAX_AUDIO_EVENTS,
 ) -> dict[str, object]:
-    if frame_count <= 0:
+    sampling_mode = sampling_mode.strip().lower()
+    if sampling_mode not in {"audio", "uniform"}:
+        raise ValueError("sampling_mode must be audio or uniform")
+    if sampling_mode == "uniform" and frame_count <= 0:
         raise ValueError("frame_count must be positive")
     update_import_job(
         status="probing",
         message="Reading video duration...",
         progress=2.0,
         current_frame=0,
-        total_frames=frame_count,
+        total_frames=frame_count if sampling_mode == "uniform" else 0,
     )
     imageio_ffmpeg = ensure_video_dependency()
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     duration = probe_duration(ffmpeg, video_path)
+    events: list[dict[str, float | int]] = []
+    if sampling_mode == "audio":
+        events = analyze_audio_events(ffmpeg, video_path, duration, max_events)
+
     dataset_dir = unique_dataset_dir(dataset_name or Path(source_video_name).stem)
     frames_dir = dataset_dir / "frames"
     crops_dir = dataset_dir / "crops"
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    crops_dir.mkdir(parents=True, exist_ok=True)
-
-    dataset_id = dataset_dir.name
-    video_id = compact_slug(Path(source_video_name).stem, 48, "video")
-    prefix = video_id
-    timestamps = [((index + 0.5) * duration / frame_count) for index in range(frame_count)]
-    rows: list[dict[str, str]] = []
-    created_at = now_iso()
-    update_import_job(
-        status="extracting",
-        message=f"Extracting {frame_count} evenly spaced frames...",
-        progress=5.0,
-        current_frame=0,
-        total_frames=frame_count,
-        dataset_id=dataset_id,
-        video_id=video_id,
-    )
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        tasks = []
-        for index, timestamp in enumerate(timestamps, start=1):
-            frame_id = f"{prefix}_{index:05d}"
-            image_name = f"frame_{index:05d}.jpg"
-            frame_path = frames_dir / image_name
-            rows.append(
+    try:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        dataset_id = dataset_dir.name
+        video_id = compact_slug(Path(source_video_name).stem, 48, "video")
+        rows: list[dict[str, str]] = []
+        created_at = now_iso()
+        if sampling_mode == "uniform":
+            specs = [
                 {
-                    "dataset_id": dataset_id,
-                    "video_id": video_id,
-                    "frame_id": frame_id,
-                    "frame_path": str(frame_path),
-                    "source_video": source_video_name,
-                    "source_frame_index": str(index),
-                    "timestamp_sec": f"{timestamp:.3f}",
-                    "created_at": created_at,
+                    "timestamp": (index + 0.5) * duration / frame_count,
+                    "frame_id": f"{video_id}_{index + 1:05d}",
+                    "image_name": f"frame_{index + 1:05d}.jpg",
+                    "event_index": "",
+                    "event_time": "",
+                    "offset": "",
+                    "peak_db": "",
+                    "delta_db": "",
                 }
-            )
-            tasks.append(pool.submit(extract_frame, ffmpeg, video_path, frame_path, timestamp, IMPORT_WIDTH))
-        completed = 0
-        for task in as_completed(tasks):
-            task.result()
-            completed += 1
-            update_import_job(
-                status="extracting",
-                message=f"Extracted frame {completed} of {frame_count}.",
-                progress=5.0 + completed * 90.0 / max(1, frame_count),
-                current_frame=completed,
-                total_frames=frame_count,
-            )
-    missing_frames = [row["frame_path"] for row in rows if not Path(row["frame_path"]).exists()]
-    if missing_frames:
-        raise RuntimeError(f"Frame extraction completed but {len(missing_frames)} image file(s) are not readable.")
-    update_import_job(status="writing", message="Writing manifests...", progress=97.0)
-    write_frames(dataset_dir, rows)
-    write_crops(dataset_dir, [])
-    (dataset_dir / "README_number_labeling.md").write_text(
-        "# Number Recognition Crop Dataset\n\n"
-        f"Source video: `{source_video_name}`\n\n"
-        "Frames: `frames/`\n"
-        "Crops: `crops/`\n"
-        "Frame manifest: `frame_manifest.csv`\n"
-        "Crop manifest: `crop_manifest.csv`\n",
-        encoding="utf-8",
-    )
-    return {
-        "dataset_id": dataset_id,
-        "video_id": video_id,
-        "frame_count": len(rows),
-        "message": f"Imported {len(rows)} frames into {dataset_id}.",
-    }
+                for index in range(frame_count)
+            ]
+            progress_start = 5.0
+            progress_span = 90.0
+            extraction_message = f"Extracting {frame_count} evenly spaced frames..."
+        else:
+            specs = []
+            for event in events:
+                event_index = int(event["event_index"])
+                for offset in AUDIO_SAMPLE_OFFSETS_SECONDS:
+                    offset_ms = round(offset * 1000)
+                    specs.append(
+                        {
+                            "timestamp": float(event["time_sec"]) + offset,
+                            "frame_id": f"{video_id}_e{event_index:03d}_o{offset_ms:04d}ms",
+                            "image_name": f"event_{event_index:03d}_{offset_ms:04d}ms.jpg",
+                            "event_index": str(event_index),
+                            "event_time": f"{float(event['time_sec']):.3f}",
+                            "offset": f"{offset:.3f}",
+                            "peak_db": f"{float(event['peak_db']):.3f}",
+                            "delta_db": f"{float(event['delta_db']):.3f}",
+                        }
+                    )
+            progress_start = 62.0
+            progress_span = 33.0
+            extraction_message = f"Extracting {len(specs)} frames from {len(events)} sound event(s)..."
+
+        total_frames = len(specs)
+        update_import_job(
+            status="extracting",
+            message=extraction_message,
+            progress=progress_start,
+            current_frame=0,
+            total_frames=total_frames,
+            dataset_id=dataset_id,
+            video_id=video_id,
+        )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tasks = []
+            for index, spec in enumerate(specs, start=1):
+                frame_path = frames_dir / str(spec["image_name"])
+                rows.append(
+                    {
+                        "dataset_id": dataset_id,
+                        "video_id": video_id,
+                        "frame_id": str(spec["frame_id"]),
+                        "frame_path": str(frame_path),
+                        "source_video": source_video_name,
+                        "source_frame_index": str(index),
+                        "timestamp_sec": f"{float(spec['timestamp']):.3f}",
+                        "sampling_mode": sampling_mode,
+                        "audio_event_index": str(spec["event_index"]),
+                        "audio_event_time_sec": str(spec["event_time"]),
+                        "sample_offset_sec": str(spec["offset"]),
+                        "audio_peak_db": str(spec["peak_db"]),
+                        "audio_delta_db": str(spec["delta_db"]),
+                        "created_at": created_at,
+                    }
+                )
+                tasks.append(pool.submit(extract_frame, ffmpeg, video_path, frame_path, float(spec["timestamp"]), IMPORT_WIDTH))
+            completed = 0
+            for task in as_completed(tasks):
+                task.result()
+                completed += 1
+                update_import_job(
+                    status="extracting",
+                    message=f"Extracted frame {completed} of {total_frames}.",
+                    progress=progress_start + completed * progress_span / max(1, total_frames),
+                    current_frame=completed,
+                    total_frames=total_frames,
+                )
+        missing_frames = [row["frame_path"] for row in rows if not Path(row["frame_path"]).exists()]
+        if missing_frames:
+            raise RuntimeError(f"Frame extraction completed but {len(missing_frames)} image file(s) are not readable.")
+        update_import_job(status="writing", message="Writing manifests...", progress=97.0)
+        write_frames(dataset_dir, rows)
+        write_crops(dataset_dir, [])
+        sampling_note = (
+            f"Sampling: break-sound events at anchors {AUDIO_SAMPLE_ANCHORS_SECONDS}, "
+            f"{AUDIO_FRAMES_PER_ANCHOR} frames per anchor\n"
+            if sampling_mode == "audio"
+            else f"Sampling: {frame_count} evenly spaced frames\n"
+        )
+        (dataset_dir / "README_number_labeling.md").write_text(
+            "# Number Recognition Crop Dataset\n\n"
+            f"Source video: `{source_video_name}`\n\n"
+            f"{sampling_note}\n"
+            "Frames: `frames/`\n"
+            "Crops: `crops/`\n"
+            "Frame manifest: `frame_manifest.csv`\n"
+            "Crop manifest: `crop_manifest.csv`\n",
+            encoding="utf-8",
+        )
+        event_count = len(events) if sampling_mode == "audio" else 0
+        message = (
+            f"Imported {len(rows)} frames from {event_count} sound event(s) into {dataset_id}."
+            if sampling_mode == "audio"
+            else f"Imported {len(rows)} evenly spaced frames into {dataset_id}."
+        )
+        return {
+            "dataset_id": dataset_id,
+            "video_id": video_id,
+            "frame_count": len(rows),
+            "event_count": event_count,
+            "sampling_mode": sampling_mode,
+            "message": message,
+        }
+    except Exception:
+        shutil.rmtree(dataset_dir, ignore_errors=True)
+        raise
 
 
 def write_request_body_to_file(handler: BaseHTTPRequestHandler, target: Path) -> None:
@@ -1514,6 +1767,8 @@ def import_uploaded_video(handler: BaseHTTPRequestHandler, query: dict[str, list
             int(query.get("frame_count", ["100"])[0]),
             query.get("dataset_name", [""])[0].strip() or None,
             source_video_name,
+            query.get("sampling_mode", ["audio"])[0],
+            int(query.get("max_events", [str(DEFAULT_MAX_AUDIO_EVENTS)])[0]),
         )
         update_import_job(
             status="done",
